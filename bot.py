@@ -16,15 +16,20 @@ if not BOT_TOKEN or not CHAT_ID:
     raise SystemExit("❌ لازم تحدد BOT_TOKEN و CHAT_ID")
 
 # ==========================================================
-# إعدادات الاستراتيجية بالظبط زي الشارت:
+# إعدادات الاستراتيجية زي الشارت بالظبط:
 # DEMA ATR [BackQuant] 7 close 14 1.7 Dema 50
 # ==========================================================
-ATR_SMOOTH_LEN = 7      # 7
-SOURCE         = "close"# close
-ATR_LEN        = 14     # 14
-ATR_MULT       = 1.7    # 1.7
-DEMA_LEN       = 50     # Dema 50
-TIMEFRAME      = "1h"   # فريم الساعة زي الشارت
+ATR_SMOOTH_LEN = 7       # 7
+SOURCE         = "close" # close
+ATR_LEN        = 14      # 14
+ATR_MULT       = 1.7     # 1.7
+DEMA_LEN       = 50      # Dema 50
+TIMEFRAME      = "1h"    # فريم الساعة
+
+# ==========================================================
+# تأكيد الانعكاس: ساعتين (شمعتين إغلاق كاملتين)
+# ==========================================================
+CONFIRM_CANDLES = 2
 
 PAIRS = [
     "EURUSD=X","GBPUSD=X","USDJPY=X","USDCHF=X","USDCAD=X",
@@ -54,26 +59,22 @@ def send_telegram(msg: str):
 
 def is_forex_market_open(dt_utc: datetime) -> bool:
     """
-    مواعيد سوق الفوركس:
-    يفتح الأحد 22:00 UTC (الاثنين 00:00 بتوقيت القاهرة شتاءً)
-    يقفل الجمعة 22:00 UTC (السبت 00:00 بتوقيت القاهرة شتاءً)
+    يفتح الأحد 22:00 UTC (الاثنين 00:00 القاهرة شتاءً)
+    يقفل الجمعة 22:00 UTC (السبت 00:00 القاهرة شتاءً)
     """
-    wd = dt_utc.weekday()  # 0=Mon ... 4=Fri, 5=Sat, 6=Sun
+    wd = dt_utc.weekday()
     hour = dt_utc.hour
 
-    if wd == 5:                 # السبت مغلق
+    if wd == 5:
         return False
-    if wd == 6 and hour < 22:   # الأحد قبل 22:00 UTC مغلق
+    if wd == 6 and hour < 22:
         return False
-    if wd == 4 and hour >= 22:  # الجمعة بعد 22:00 UTC مغلق
+    if wd == 4 and hour >= 22:
         return False
     return True
 
 
 def is_gold_daily_break(dt_utc: datetime) -> bool:
-    """
-    بريك الصيانة اليومي للذهب (حوالي 21:00 - 23:00 UTC)
-    """
     return 21 <= dt_utc.hour < 23
 
 
@@ -98,14 +99,12 @@ def get_data(symbol: str) -> pd.DataFrame:
 
 
 def calc_dema(series: pd.Series, length: int) -> pd.Series:
-    # DEMA = 2 * EMA1 - EMA2
     ema1 = series.ewm(span=length, adjust=False).mean()
     ema2 = ema1.ewm(span=length, adjust=False).mean()
     return 2 * ema1 - ema2
 
 
 def calc_atr_pine(df: pd.DataFrame, length: int) -> pd.Series:
-    # نفس ta.atr في Pine Script (RMA لـ True Range)
     prev_close = df["close"].shift(1)
     tr = pd.concat([
         df["high"] - df["low"],
@@ -120,8 +119,6 @@ def compute_backquant_dema_atr(df: pd.DataFrame):
 
     dema = calc_dema(src, DEMA_LEN)
     atr_raw = calc_atr_pine(df, ATR_LEN)
-
-    # تنعيم ATR بالإعداد 7 زي الشارت
     atr_smooth = atr_raw.ewm(span=ATR_SMOOTH_LEN, adjust=False).mean()
 
     n = len(df)
@@ -146,7 +143,6 @@ def compute_backquant_dema_atr(df: pd.DataFrame):
         else:
             prev_close = df["close"].iloc[i - 1]
 
-            # Ratchet Logic (Trailing Stop) زي المؤشر
             final_upper = (
                 basic_upper
                 if (basic_upper < prev_final_upper or prev_close > prev_final_upper)
@@ -173,18 +169,44 @@ def compute_backquant_dema_atr(df: pd.DataFrame):
     return trends, active_line, dema
 
 
+def check_confirmed_flip(trends):
+    """
+    يتأكد إن القلب حصل فعلاً واستمر لمدة CONFIRM_CANDLES (2 شمعة = ساعتين)
+    بدون ما يرجع للاتجاه القديم.
+    """
+    total = len(trends)
+    flip_idx = total - 1 - CONFIRM_CANDLES
+
+    if flip_idx < 1:
+        return None
+
+    before_flip = trends[flip_idx - 1]
+    flip_trend = trends[flip_idx]
+    after = trends[flip_idx + 1:]
+
+    if before_flip == flip_trend:
+        return None
+
+    if not all(t == flip_trend for t in after):
+        return None
+
+    if trends[-1] != flip_trend:
+        return None
+
+    return flip_trend
+
+
 def scan_once():
     now_utc = datetime.now(timezone.utc)
     now_eg = now_utc.astimezone(CAIRO_TZ)
 
     print(f"🕒 القاهرة: {now_eg.strftime('%Y-%m-%d %H:%M')} | UTC: {now_utc.strftime('%Y-%m-%d %H:%M')}")
 
-    # فحص مواعيد قفل السوق
     if not is_forex_market_open(now_utc):
         print("⏸️ سوق الفوركس مغلق (عطلة نهاية الأسبوع) - لا توجد إشارات.")
         return
 
-    print("🔍 بدء الفحص بمعاملات DEMA ATR [BackQuant] 7 close 14 1.7 Dema 50 ...")
+    print(f"🔍 بدء الفحص (تأكيد بـ {CONFIRM_CANDLES} شمعة إغلاق = {CONFIRM_CANDLES} ساعات)...")
 
     for sym in PAIRS:
         try:
@@ -193,61 +215,74 @@ def scan_once():
                 continue
 
             df = get_data(sym)
-            if len(df) < max(DEMA_LEN * 2, ATR_LEN + ATR_SMOOTH_LEN) + 10:
+            if len(df) < max(DEMA_LEN * 2, ATR_LEN + ATR_SMOOTH_LEN) + 15:
                 continue
 
-            # نعتمد على الشمعة المقفولة فقط
             now_ts = time.time()
             last_candle_open = df["time"].iloc[-1]
 
             if now_ts - last_candle_open < 3600:
                 closed_df = df.iloc[:-1].copy()
+                live_close = df["close"].iloc[-1]
+                has_live = True
             else:
                 closed_df = df.copy()
+                live_close = None
+                has_live = False
 
             if len(closed_df) < max(DEMA_LEN * 2, ATR_LEN + ATR_SMOOTH_LEN) + 5:
                 continue
 
-            # التأكد إن البيانات حديثة مش قديمة
             last_closed_time = closed_df["time"].iloc[-1] + 3600
             if now_ts - last_closed_time > 3 * 3600:
                 print(f"⚠️ بيانات {sym} قديمة - تخطي.")
                 continue
 
             trends, active_line, dema = compute_backquant_dema_atr(closed_df)
+            confirmed_trend = check_confirmed_flip(trends)
 
-            prev_trend = trends[-2]
-            curr_trend = trends[-1]
-            price = closed_df["close"].iloc[-1]
             name = sym.replace("=X", "").replace("GC=F", "XAUUSD")
+            price = closed_df["close"].iloc[-1]
+
+            if confirmed_trend is None:
+                state = "BUY/صاعد 🟢" if trends[-1] == 1 else "SELL/هابط 🔴"
+                print(f"ℹ️ {name}: {state} (لا يوجد قلب مؤكد بساعتين جديد)")
+                continue
+
+            # تأكيد إضافي: السعر الحالي أثناء الشمعة الجارية لازم يكون مع الاتجاه الجديد
+            if has_live and pd.notna(live_close):
+                if confirmed_trend == 1 and live_close < active_line:
+                    print(f"⚠️ {name}: السعر الحالي رجع كسر خط الشراء - إلغاء الإشارة.")
+                    continue
+                if confirmed_trend == -1 and live_close > active_line:
+                    print(f"⚠️ {name}: السعر الحالي رجع كسر خط البيع - إلغاء الإشارة.")
+                    continue
 
             candle_time_eg = datetime.fromtimestamp(
                 closed_df["time"].iloc[-1], tz=timezone.utc
             ).astimezone(CAIRO_TZ).strftime("%Y-%m-%d %H:%M")
 
-            if prev_trend == -1 and curr_trend == 1:
+            if confirmed_trend == 1:
                 send_telegram(
-                    f"🟢 <b>BUY إشارة (DEMA ATR)</b>\n"
+                    f"🟢 <b>BUY إشارة مؤكدة (DEMA ATR)</b>\n"
                     f"الزوج: <b>{name}</b>\n"
                     f"السعر: <code>{price:.5f}</code>\n"
                     f"خط المؤشر: <code>{active_line:.5f}</code>\n"
-                    f"شمعة الإغلاق: <code>{candle_time_eg} (القاهرة)</code>"
+                    f"التأكيد: <code>ساعتين ({CONFIRM_CANDLES} شمعة إغلاق) بدون انعكاس</code>\n"
+                    f"شمعة التأكيد: <code>{candle_time_eg} (القاهرة)</code>"
                 )
-                print(f"✅ BUY {name} @ {price:.5f}")
+                print(f"✅ BUY مؤكد {name} @ {price:.5f}")
 
-            elif prev_trend == 1 and curr_trend == -1:
+            elif confirmed_trend == -1:
                 send_telegram(
-                    f"🔴 <b>SELL إشارة (DEMA ATR)</b>\n"
+                    f"🔴 <b>SELL إشارة مؤكدة (DEMA ATR)</b>\n"
                     f"الزوج: <b>{name}</b>\n"
                     f"السعر: <code>{price:.5f}</code>\n"
                     f"خط المؤشر: <code>{active_line:.5f}</code>\n"
-                    f"شمعة الإغلاق: <code>{candle_time_eg} (القاهرة)</code>"
+                    f"التأكيد: <code>ساعتين ({CONFIRM_CANDLES} شمعة إغلاق) بدون انعكاس</code>\n"
+                    f"شمعة التأكيد: <code>{candle_time_eg} (القاهرة)</code>"
                 )
-                print(f"✅ SELL {name} @ {price:.5f}")
-
-            else:
-                state = "BUY/صاعد 🟢" if curr_trend == 1 else "SELL/هابط 🔴"
-                print(f"ℹ️ {name}: {state} | Line: {active_line:.5f}")
+                print(f"✅ SELL مؤكد {name} @ {price:.5f}")
 
         except Exception as e:
             print(f"خطأ في {sym}: {e}")
@@ -257,4 +292,4 @@ def scan_once():
 
 
 if __name__ == "__main__":
-    scan_once() 
+    scan_once()
