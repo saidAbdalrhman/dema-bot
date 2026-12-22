@@ -1,4 +1,5 @@
 import os
+import json
 import time
 import numpy as np
 import pandas as pd
@@ -17,17 +18,17 @@ if not BOT_TOKEN or not CHAT_ID or not TWELVE_API_KEY:
     raise SystemExit("❌ لازم تحدد BOT_TOKEN و CHAT_ID و TWELVE_API_KEY")
 
 # ==========================================================
-# مطابق تماماً لكود Pine Script الأصلي:
-# DEMA ATR [BackQuant]
-# periodDema = 7 | source = close | periodAtr = 14 | factorAtr = 1.7
+# مطابق لكود Pine Script الأصلي: DEMA ATR [BackQuant]
 # ==========================================================
 PERIOD_DEMA = 7
 PERIOD_ATR  = 14
 FACTOR_ATR  = 1.7
 TIMEFRAME   = "1h"
 
-# تأكيد الانعكاس: ساعتين (شمعتين إغلاق كاملتين)
-CONFIRM_CANDLES = 2
+# تأكيد الانعكاس: ساعة واحدة (شمعة إغلاق واحدة)
+CONFIRM_CANDLES = 1
+
+STATE_FILE = "state.json"
 
 PAIRS = [
     "EUR/USD", "GBP/USD", "USD/JPY", "USD/CHF", "USD/CAD",
@@ -39,6 +40,24 @@ PAIRS = [
 ]
 
 CAIRO_TZ = ZoneInfo("Africa/Cairo")
+
+
+def load_state():
+    if os.path.exists(STATE_FILE):
+        try:
+            with open(STATE_FILE, "r") as f:
+                data = json.load(f)
+                return set(data.get("notified", []))
+        except Exception:
+            return set()
+    return set()
+
+
+def save_state(notified: set):
+    # نحتفظ بآخر 1000 مفتاح عشان الملف ميكبرش
+    recent = list(notified)[-1000:]
+    with open(STATE_FILE, "w") as f:
+        json.dump({"notified": recent}, f, indent=2)
 
 
 def send_telegram(msg: str):
@@ -58,11 +77,11 @@ def send_telegram(msg: str):
 def is_forex_market_open(dt_utc: datetime) -> bool:
     wd = dt_utc.weekday()
     hour = dt_utc.hour
-    if wd == 5:                  # السبت
+    if wd == 5:
         return False
-    if wd == 6 and hour < 22:    # الأحد قبل فتح السوق
+    if wd == 6 and hour < 22:
         return False
-    if wd == 4 and hour >= 22:   # الجمعة بعد قفل السوق
+    if wd == 4 and hour >= 22:
         return False
     return True
 
@@ -152,7 +171,7 @@ def compute_backquant_exact(df: pd.DataFrame):
 
         dema_atr[i] = val
 
-    trend = np.zeros(n, dtype=int)  # 0=white, 1=green, -1=red
+    trend = np.zeros(n, dtype=int)
 
     for i in range(1, n):
         if np.isnan(dema_atr[i]) or np.isnan(dema_atr[i - 1]):
@@ -190,7 +209,7 @@ def check_confirmed_flip(trend: pd.Series):
         if trend.iloc[j] != flip_val:
             return None
 
-    return int(flip_val)  # 1 = BUY, -1 = SELL
+    return int(flip_val)
 
 
 def scan_once():
@@ -202,7 +221,10 @@ def scan_once():
         print("⏸️ سوق الفوركس مغلق (عطلة نهاية الأسبوع).")
         return
 
-    print("🔍 بدء الفحص بمنطق BackQuant الأصلي (Dema 7 + ATR 14×1.7 + تأكيد ساعتين)...")
+    notified = load_state()
+    state_changed = False
+
+    print(f"🔍 بدء الفحص (Dema 7 + ATR 14×1.7 + تأكيد {CONFIRM_CANDLES} شمعة)...")
 
     for idx, sym in enumerate(PAIRS):
         try:
@@ -241,10 +263,17 @@ def scan_once():
             name = sym.replace("/", "")
             price = closed_df["close"].iloc[-1]
             line_val = dema_atr.iloc[-1]
+            last_ts = int(closed_df["time"].iloc[-1])
 
             if confirmed is None:
                 curr = "BUY/أخضر 🟢" if trend.iloc[-1] == 1 else ("SELL/أحمر 🔴" if trend.iloc[-1] == -1 else "أبيض ⚪")
                 print(f"ℹ️ {name}: {curr} | DemaAtr={line_val:.5f}")
+                continue
+
+            # مفتاح فريد لكل إشارة على كل شمعة لمنع التكرار
+            signal_key = f"{name}_{confirmed}_{last_ts}"
+            if signal_key in notified:
+                print(f"⏭️ {name}: الإشارة ({confirmed}) لهذه الشمعة تم إرسالها مسبقاً.")
                 continue
 
             if has_live and pd.notna(live_close):
@@ -265,7 +294,7 @@ def scan_once():
                     f"الزوج: <b>{name}</b>\n"
                     f"السعر: <code>{price:.5f}</code>\n"
                     f"خط DemaAtr: <code>{line_val:.5f}</code>\n"
-                    f"التأكيد: <code>ساعتين ({CONFIRM_CANDLES} شمعة) بدون انعكاس</code>\n"
+                    f"التأكيد: <code>{CONFIRM_CANDLES} شمعة إغلاق بدون انعكاس</code>\n"
                     f"شمعة التأكيد: <code>{candle_time_eg} (القاهرة)</code>"
                 )
                 print(f"✅ BUY مؤكد {name} @ {price:.5f}")
@@ -276,16 +305,23 @@ def scan_once():
                     f"الزوج: <b>{name}</b>\n"
                     f"السعر: <code>{price:.5f}</code>\n"
                     f"خط DemaAtr: <code>{line_val:.5f}</code>\n"
-                    f"التأكيد: <code>ساعتين ({CONFIRM_CANDLES} شمعة) بدون انعكاس</code>\n"
+                    f"التأكيد: <code>{CONFIRM_CANDLES} شمعة إغلاق بدون انعكاس</code>\n"
                     f"شمعة التأكيد: <code>{candle_time_eg} (القاهرة)</code>"
                 )
                 print(f"✅ SELL مؤكد {name} @ {price:.5f}")
+
+            notified.add(signal_key)
+            state_changed = True
 
         except Exception as e:
             print(f"❌ خطأ في {sym}: {e}")
 
         if idx < len(PAIRS) - 1:
             time.sleep(8)
+
+    if state_changed:
+        save_state(notified)
+        print("💾 تم حفظ الإشارات المرسلة في state.json")
 
     print("✔️ انتهى الفحص")
 
