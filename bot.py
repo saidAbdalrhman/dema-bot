@@ -14,11 +14,12 @@ BOT_TOKEN      = os.getenv("BOT_TOKEN")
 CHAT_ID        = os.getenv("CHAT_ID")
 TWELVE_API_KEY = os.getenv("TWELVE_API_KEY")
 
-if not BOT_TOKEN or not CHAT_ID or not TWELVE_API_KEY:
-    raise SystemExit("❌ لازم تحدد BOT_TOKEN و CHAT_ID و TWELVE_API_KEY")
+if not BOT_TOKEN or not CHAT_ID:
+    raise SystemExit("❌ لازم تحدد BOT_TOKEN و CHAT_ID")
 
 # ==========================================================
 # مطابق لكود Pine Script الأصلي: DEMA ATR [BackQuant]
+# periodDema = 7 | source = close | periodAtr = 14 | factorAtr = 1.7
 # ==========================================================
 PERIOD_DEMA = 7
 PERIOD_ATR  = 14
@@ -54,7 +55,6 @@ def load_state():
 
 
 def save_state(notified: set):
-    # نحتفظ بآخر 1000 مفتاح عشان الملف ميكبرش
     recent = list(notified)[-1000:]
     with open(STATE_FILE, "w") as f:
         json.dump({"notified": recent}, f, indent=2)
@@ -77,11 +77,11 @@ def send_telegram(msg: str):
 def is_forex_market_open(dt_utc: datetime) -> bool:
     wd = dt_utc.weekday()
     hour = dt_utc.hour
-    if wd == 5:
+    if wd == 5:                  # السبت
         return False
-    if wd == 6 and hour < 22:
+    if wd == 6 and hour < 22:    # الأحد قبل فتح السوق
         return False
-    if wd == 4 and hour >= 22:
+    if wd == 4 and hour >= 22:   # الجمعة بعد قفل السوق
         return False
     return True
 
@@ -90,7 +90,16 @@ def is_gold_daily_break(dt_utc: datetime) -> bool:
     return 21 <= dt_utc.hour < 23
 
 
+def sym_to_yahoo(sym: str) -> str:
+    if sym == "XAU/USD":
+        return "GC=F"
+    return sym.replace("/", "") + "=X"
+
+
 def get_data_twelvedata(symbol: str) -> pd.DataFrame:
+    if not TWELVE_API_KEY:
+        raise ValueError("TWELVE_API_KEY غير موجود")
+
     url = (
         f"https://api.twelvedata.com/time_series"
         f"?symbol={symbol}&interval={TIMEFRAME}&outputsize=500"
@@ -98,7 +107,7 @@ def get_data_twelvedata(symbol: str) -> pd.DataFrame:
     )
     r = requests.get(url, timeout=20).json()
 
-    if "values" not in r:
+    if "values" not in r or r.get("status") == "error":
         raise ValueError(f"TwelveData error for {symbol}: {r}")
 
     rows = list(reversed(r["values"]))
@@ -113,6 +122,27 @@ def get_data_twelvedata(symbol: str) -> pd.DataFrame:
             "close": float(row["close"]),
         })
     return pd.DataFrame(data)
+
+
+def get_data_yahoo(symbol: str) -> pd.DataFrame:
+    y_sym = sym_to_yahoo(symbol)
+    url = (
+        f"https://query1.finance.yahoo.com/v8/finance/chart/"
+        f"{y_sym}?interval={TIMEFRAME}&range=1mo"
+    )
+    r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=15).json()
+    res = r["chart"]["result"][0]
+    q = res["indicators"]["quote"][0]
+    timestamps = res["timestamp"]
+
+    df = pd.DataFrame({
+        "time": timestamps,
+        "open": q["open"],
+        "high": q["high"],
+        "low": q["low"],
+        "close": q["close"],
+    }).dropna().reset_index(drop=True)
+    return df
 
 
 def pine_ema(series: pd.Series, length: int) -> pd.Series:
@@ -224,15 +254,38 @@ def scan_once():
     notified = load_state()
     state_changed = False
 
+    td_available = bool(TWELVE_API_KEY)
     print(f"🔍 بدء الفحص (Dema 7 + ATR 14×1.7 + تأكيد {CONFIRM_CANDLES} شمعة)...")
 
     for idx, sym in enumerate(PAIRS):
+        used_twelve = False
         try:
             if sym == "XAU/USD" and is_gold_daily_break(now_utc):
                 print("⏸️ الذهب في بريك الصيانة اليومي - تخطي مؤقت.")
                 continue
 
-            df = get_data_twelvedata(sym)
+            df = None
+
+            if td_available:
+                try:
+                    df = get_data_twelvedata(sym)
+                    used_twelve = True
+                except Exception as e_td:
+                    err_str = str(e_td)
+                    print(f"⚠️ TwelveData فشل مع {sym}: {err_str} - التحويل لـ Yahoo...")
+                    if ("429" in err_str or "credits" in err_str.lower()
+                            or "limit" in err_str.lower() or "api key" in err_str.lower()):
+                        td_available = False
+                        print("🚫 تم تعطيل TwelveData لبقية هذا التشغيل (حد الطلبات/الكرديت).")
+
+            if df is None:
+                try:
+                    df = get_data_yahoo(sym)
+                    print(f"🔄 تم جلب {sym} من Yahoo كاحتياطي.")
+                except Exception as e_yh:
+                    print(f"❌ فشل جلب {sym} من Yahoo أيضاً: {e_yh}")
+                    continue
+
             if len(df) < 200:
                 print(f"⚠️ بيانات {sym} غير كافية.")
                 continue
@@ -270,7 +323,6 @@ def scan_once():
                 print(f"ℹ️ {name}: {curr} | DemaAtr={line_val:.5f}")
                 continue
 
-            # مفتاح فريد لكل إشارة على كل شمعة لمنع التكرار
             signal_key = f"{name}_{confirmed}_{last_ts}"
             if signal_key in notified:
                 print(f"⏭️ {name}: الإشارة ({confirmed}) لهذه الشمعة تم إرسالها مسبقاً.")
@@ -288,6 +340,8 @@ def scan_once():
                 closed_df["time"].iloc[-1], tz=timezone.utc
             ).astimezone(CAIRO_TZ).strftime("%Y-%m-%d %H:%M")
 
+            source_note = "TwelveData" if used_twelve else "Yahoo"
+
             if confirmed == 1:
                 send_telegram(
                     f"🟢 <b>BUY إشارة مؤكدة (BackQuant DEMA ATR)</b>\n"
@@ -295,7 +349,8 @@ def scan_once():
                     f"السعر: <code>{price:.5f}</code>\n"
                     f"خط DemaAtr: <code>{line_val:.5f}</code>\n"
                     f"التأكيد: <code>{CONFIRM_CANDLES} شمعة إغلاق بدون انعكاس</code>\n"
-                    f"شمعة التأكيد: <code>{candle_time_eg} (القاهرة)</code>"
+                    f"شمعة التأكيد: <code>{candle_time_eg} (القاهرة)</code>\n"
+                    f"المصدر: <code>{source_note}</code>"
                 )
                 print(f"✅ BUY مؤكد {name} @ {price:.5f}")
 
@@ -306,7 +361,8 @@ def scan_once():
                     f"السعر: <code>{price:.5f}</code>\n"
                     f"خط DemaAtr: <code>{line_val:.5f}</code>\n"
                     f"التأكيد: <code>{CONFIRM_CANDLES} شمعة إغلاق بدون انعكاس</code>\n"
-                    f"شمعة التأكيد: <code>{candle_time_eg} (القاهرة)</code>"
+                    f"شمعة التأكيد: <code>{candle_time_eg} (القاهرة)</code>\n"
+                    f"المصدر: <code>{source_note}</code>"
                 )
                 print(f"✅ SELL مؤكد {name} @ {price:.5f}")
 
@@ -317,7 +373,10 @@ def scan_once():
             print(f"❌ خطأ في {sym}: {e}")
 
         if idx < len(PAIRS) - 1:
-            time.sleep(8)
+            if used_twelve and td_available:
+                time.sleep(8)
+            else:
+                time.sleep(0.5)
 
     if state_changed:
         save_state(notified)
