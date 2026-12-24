@@ -26,18 +26,25 @@ PERIOD_ATR  = 14
 FACTOR_ATR  = 1.7
 TIMEFRAME   = "1h"
 
-# تأكيد الانعكاس: ساعة واحدة (شمعة إغلاق واحدة)
+# تأكيد الانعكاس: شمعة إغلاق واحدة
 CONFIRM_CANDLES = 1
+
+# فلاتر منع فخاخ السبايك / الدخول في القمم والقيعان
+MAX_DIST_ATR_MULT   = 2.2   # أقصى بعد للسعر عن خط DemaAtr مقاس بالـ ATR
+MAX_CANDLE_RANGE_ATR = 2.8  # أقصى طول لشمعة التأكيد مقاس بالـ ATR
+MAX_CANDLE_BODY_ATR  = 2.2  # أقصى جسم لشمعة التأكيد مقاس بالـ ATR
 
 STATE_FILE = "state.json"
 
+# حطينا XAU/USD أول القائمة عشان ياخد من TwelveData قبل أي Rate Limit
 PAIRS = [
+    "XAU/USD",
     "EUR/USD", "GBP/USD", "USD/JPY", "USD/CHF", "USD/CAD",
     "AUD/USD", "NZD/USD", "EUR/GBP", "EUR/JPY", "EUR/CHF",
     "EUR/CAD", "EUR/AUD", "EUR/NZD", "GBP/JPY", "GBP/CHF",
     "GBP/CAD", "GBP/AUD", "GBP/NZD", "AUD/JPY", "AUD/CHF",
     "AUD/CAD", "AUD/NZD", "NZD/JPY", "NZD/CHF", "NZD/CAD",
-    "CAD/JPY", "CAD/CHF", "CHF/JPY", "XAU/USD"
+    "CAD/JPY", "CAD/CHF", "CHF/JPY"
 ]
 
 CAIRO_TZ = ZoneInfo("Africa/Cairo")
@@ -91,8 +98,6 @@ def is_gold_daily_break(dt_utc: datetime) -> bool:
 
 
 def sym_to_yahoo(sym: str) -> str:
-    if sym == "XAU/USD":
-        return "GC=F"
     return sym.replace("/", "") + "=X"
 
 
@@ -219,7 +224,7 @@ def compute_backquant_exact(df: pd.DataFrame):
         if dema_short:
             trend[i] = -1
 
-    return pd.Series(dema_atr, index=df.index), pd.Series(trend, index=df.index)
+    return pd.Series(dema_atr, index=df.index), pd.Series(trend, index=df.index), atr
 
 
 def check_confirmed_flip(trend: pd.Series):
@@ -255,7 +260,7 @@ def scan_once():
     state_changed = False
 
     td_available = bool(TWELVE_API_KEY)
-    print(f"🔍 بدء الفحص (Dema 7 + ATR 14×1.7 + تأكيد {CONFIRM_CANDLES} شمعة)...")
+    print(f"🔍 بدء الفحص (Dema 7 + ATR 14×1.7 + تأكيد {CONFIRM_CANDLES} شمعة + فلتر سبايك)...")
 
     for idx, sym in enumerate(PAIRS):
         used_twelve = False
@@ -272,13 +277,18 @@ def scan_once():
                     used_twelve = True
                 except Exception as e_td:
                     err_str = str(e_td)
-                    print(f"⚠️ TwelveData فشل مع {sym}: {err_str} - التحويل لـ Yahoo...")
+                    print(f"⚠️ TwelveData فشل مع {sym}: {err_str}")
+
                     if ("429" in err_str or "credits" in err_str.lower()
                             or "limit" in err_str.lower() or "api key" in err_str.lower()):
                         td_available = False
                         print("🚫 تم تعطيل TwelveData لبقية هذا التشغيل (حد الطلبات/الكرديت).")
 
             if df is None:
+                # منع الرجوع لـ Yahoo في الذهب عشان GC=F مش مطابق لـ XAU/USD الفوري
+                if sym == "XAU/USD":
+                    print("⚠️ تخطي الذهب XAU/USD (مفيش بيانات دقيقة من TwelveData حالياً، ومش هنستخدم GC=F الغلط).")
+                    continue
                 try:
                     df = get_data_yahoo(sym)
                     print(f"🔄 تم جلب {sym} من Yahoo كاحتياطي.")
@@ -310,17 +320,18 @@ def scan_once():
                 print(f"⚠️ بيانات {sym} قديمة - تخطي.")
                 continue
 
-            dema_atr, trend = compute_backquant_exact(closed_df)
+            dema_atr, trend, atr_series = compute_backquant_exact(closed_df)
             confirmed = check_confirmed_flip(trend)
 
             name = sym.replace("/", "")
             price = closed_df["close"].iloc[-1]
             line_val = dema_atr.iloc[-1]
+            atr_val = atr_series.iloc[-1]
             last_ts = int(closed_df["time"].iloc[-1])
 
             if confirmed is None:
                 curr = "BUY/أخضر 🟢" if trend.iloc[-1] == 1 else ("SELL/أحمر 🔴" if trend.iloc[-1] == -1 else "أبيض ⚪")
-                print(f"ℹ️ {name}: {curr} | DemaAtr={line_val:.5f}")
+                print(f"ℹ️ {name}: {curr} | DemaAtr={line_val:.5f} | ATR={atr_val:.5f}")
                 continue
 
             signal_key = f"{name}_{confirmed}_{last_ts}"
@@ -328,6 +339,27 @@ def scan_once():
                 print(f"⏭️ {name}: الإشارة ({confirmed}) لهذه الشمعة تم إرسالها مسبقاً.")
                 continue
 
+            # ===== فلتر 1: البعد عن خط المؤشر (منع الدخول في قمة/قاع سبايك) =====
+            if pd.notna(atr_val) and atr_val > 0:
+                dist_atr = abs(price - line_val) / atr_val
+                if dist_atr > MAX_DIST_ATR_MULT:
+                    print(f"⚠️ {name}: السعر بعيد عن الخط ({dist_atr:.2f}x ATR > {MAX_DIST_ATR_MULT}x) - تشبع/سبايك، إلغاء الإشارة.")
+                    continue
+
+                # ===== فلتر 2: شمعة التأكيد عملاقة (سبايك) =====
+                c_high = closed_df["high"].iloc[-1]
+                c_low = closed_df["low"].iloc[-1]
+                c_open = closed_df["open"].iloc[-1]
+                c_close = closed_df["close"].iloc[-1]
+
+                c_range_atr = (c_high - c_low) / atr_val
+                c_body_atr = abs(c_close - c_open) / atr_val
+
+                if c_range_atr > MAX_CANDLE_RANGE_ATR or c_body_atr > MAX_CANDLE_BODY_ATR:
+                    print(f"⚠️ {name}: شمعة تأكيد عملاقة (Range={c_range_atr:.2f}x, Body={c_body_atr:.2f}x ATR) - إلغاء الإشارة.")
+                    continue
+
+            # ===== فلتر 3: السعر الحالي أثناء الشمعة الجارية لم يكسر الخط عكسياً =====
             if has_live and pd.notna(live_close):
                 if confirmed == 1 and live_close < line_val:
                     print(f"⚠️ {name}: رجع كسر الخط لحظياً - إلغاء BUY.")
