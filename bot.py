@@ -30,21 +30,17 @@ TIMEFRAME   = "1h"
 CONFIRM_CANDLES = 1
 
 # فلاتر منع فخاخ السبايك / الدخول في القمم والقيعان
-MAX_DIST_ATR_MULT   = 2.2   # أقصى بعد للسعر عن خط DemaAtr مقاس بالـ ATR
-MAX_CANDLE_RANGE_ATR = 2.8  # أقصى طول لشمعة التأكيد مقاس بالـ ATR
-MAX_CANDLE_BODY_ATR  = 2.2  # أقصى جسم لشمعة التأكيد مقاس بالـ ATR
+MAX_DIST_ATR_MULT    = 2.2
+MAX_CANDLE_RANGE_ATR = 2.8
+MAX_CANDLE_BODY_ATR  = 2.2
 
 STATE_FILE = "state.json"
 
-# حطينا XAU/USD أول القائمة عشان ياخد من TwelveData قبل أي Rate Limit
+# الذهب + أزواج الين فقط (8 أزواج)
 PAIRS = [
     "XAU/USD",
-    "EUR/USD", "GBP/USD", "USD/JPY", "USD/CHF", "USD/CAD",
-    "AUD/USD", "NZD/USD", "EUR/GBP", "EUR/JPY", "EUR/CHF",
-    "EUR/CAD", "EUR/AUD", "EUR/NZD", "GBP/JPY", "GBP/CHF",
-    "GBP/CAD", "GBP/AUD", "GBP/NZD", "AUD/JPY", "AUD/CHF",
-    "AUD/CAD", "AUD/NZD", "NZD/JPY", "NZD/CHF", "NZD/CAD",
-    "CAD/JPY", "CAD/CHF", "CHF/JPY"
+    "USD/JPY", "EUR/JPY", "GBP/JPY", "AUD/JPY",
+    "NZD/JPY", "CAD/JPY", "CHF/JPY"
 ]
 
 CAIRO_TZ = ZoneInfo("Africa/Cairo")
@@ -260,7 +256,7 @@ def scan_once():
     state_changed = False
 
     td_available = bool(TWELVE_API_KEY)
-    print(f"🔍 بدء الفحص (Dema 7 + ATR 14×1.7 + تأكيد {CONFIRM_CANDLES} شمعة + فلتر سبايك)...")
+    print(f"🔍 بدء الفحص (الذهب + 7 أزواج ين | Dema 7 + ATR 14×1.7 + تأكيد {CONFIRM_CANDLES} شمعة)...")
 
     for idx, sym in enumerate(PAIRS):
         used_twelve = False
@@ -282,12 +278,12 @@ def scan_once():
                     if ("429" in err_str or "credits" in err_str.lower()
                             or "limit" in err_str.lower() or "api key" in err_str.lower()):
                         td_available = False
-                        print("🚫 تم تعطيل TwelveData لبقية هذا التشغيل (حد الطلبات/الكرديت).")
+                        print("🚫 تم تعطيل TwelveData لبقية هذا التشغيل.")
 
             if df is None:
-                # منع الرجوع لـ Yahoo في الذهب عشان GC=F مش مطابق لـ XAU/USD الفوري
+                # منع الرجوع لـ Yahoo في الذهب
                 if sym == "XAU/USD":
-                    print("⚠️ تخطي الذهب XAU/USD (مفيش بيانات دقيقة من TwelveData حالياً، ومش هنستخدم GC=F الغلط).")
+                    print("⚠️ تخطي الذهب XAU/USD (مفيش بيانات دقيقة من TwelveData حالياً).")
                     continue
                 try:
                     df = get_data_yahoo(sym)
@@ -339,14 +335,14 @@ def scan_once():
                 print(f"⏭️ {name}: الإشارة ({confirmed}) لهذه الشمعة تم إرسالها مسبقاً.")
                 continue
 
-            # ===== فلتر 1: البعد عن خط المؤشر (منع الدخول في قمة/قاع سبايك) =====
+            # فلتر 1: البعد عن الخط
             if pd.notna(atr_val) and atr_val > 0:
                 dist_atr = abs(price - line_val) / atr_val
                 if dist_atr > MAX_DIST_ATR_MULT:
-                    print(f"⚠️ {name}: السعر بعيد عن الخط ({dist_atr:.2f}x ATR > {MAX_DIST_ATR_MULT}x) - تشبع/سبايك، إلغاء الإشارة.")
+                    print(f"⚠️ {name}: السعر بعيد عن الخط ({dist_atr:.2f}x ATR) - إلغاء الإشارة.")
                     continue
 
-                # ===== فلتر 2: شمعة التأكيد عملاقة (سبايك) =====
+                # فلتر 2: شمعة التأكيد عملاقة
                 c_high = closed_df["high"].iloc[-1]
                 c_low = closed_df["low"].iloc[-1]
                 c_open = closed_df["open"].iloc[-1]
@@ -359,7 +355,7 @@ def scan_once():
                     print(f"⚠️ {name}: شمعة تأكيد عملاقة (Range={c_range_atr:.2f}x, Body={c_body_atr:.2f}x ATR) - إلغاء الإشارة.")
                     continue
 
-            # ===== فلتر 3: السعر الحالي أثناء الشمعة الجارية لم يكسر الخط عكسياً =====
+            # فلتر 3: السعر الحالي لم يكسر الخط عكسياً
             if has_live and pd.notna(live_close):
                 if confirmed == 1 and live_close < line_val:
                     print(f"⚠️ {name}: رجع كسر الخط لحظياً - إلغاء BUY.")
