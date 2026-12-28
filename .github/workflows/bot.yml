@@ -2,7 +2,7 @@ name: DEMA ATR Forex Scanner
 
 on:
   schedule:
-    - cron: '2 */2 * * *'
+    - cron: '2 * * * *'
   workflow_dispatch:
 
 permissions:
