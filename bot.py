@@ -29,14 +29,20 @@ TIMEFRAME   = "1h"
 # تأكيد الانعكاس: شمعة إغلاق واحدة
 CONFIRM_CANDLES = 1
 
-# فلاتر منع فخاخ السبايك / الدخول في القمم والقيعان
-MAX_DIST_ATR_MULT    = 2.2
-MAX_CANDLE_RANGE_ATR = 2.8
-MAX_CANDLE_BODY_ATR  = 2.2
+# البحث عن آخر قلب في آخر 6 شمعات مقفولة عشان ميضيعش لو التشغيل اتأخر
+LOOKBACK_FLIPS = 6
+
+# فلاتر منع السبايك (مخففة للذهب عشان الحركات القوية تتبعت زي الشارت)
+MAX_DIST_ATR_MULT_GOLD    = 6.0
+MAX_CANDLE_RANGE_ATR_GOLD = 6.0
+MAX_CANDLE_BODY_ATR_GOLD  = 6.0
+
+MAX_DIST_ATR_MULT    = 3.0
+MAX_CANDLE_RANGE_ATR = 3.5
+MAX_CANDLE_BODY_ATR  = 3.0
 
 STATE_FILE = "state.json"
 
-# الذهب + أزواج الين فقط (8 أزواج)
 PAIRS = [
     "XAU/USD",
     "USD/JPY", "EUR/JPY", "GBP/JPY", "AUD/JPY",
@@ -80,11 +86,11 @@ def send_telegram(msg: str):
 def is_forex_market_open(dt_utc: datetime) -> bool:
     wd = dt_utc.weekday()
     hour = dt_utc.hour
-    if wd == 5:                  # السبت
+    if wd == 5:
         return False
-    if wd == 6 and hour < 22:    # الأحد قبل فتح السوق
+    if wd == 6 and hour < 22:
         return False
-    if wd == 4 and hour >= 22:   # الجمعة بعد قفل السوق
+    if wd == 4 and hour >= 22:
         return False
     return True
 
@@ -223,24 +229,35 @@ def compute_backquant_exact(df: pd.DataFrame):
     return pd.Series(dema_atr, index=df.index), pd.Series(trend, index=df.index), atr
 
 
-def check_confirmed_flip(trend: pd.Series):
+def find_confirmed_flips(df: pd.DataFrame, trend: pd.Series):
+    """
+    يدور على أي قلب مؤكد (استمر CONFIRM_CANDLES شمعة بنفس الاتجاه)
+    في آخر LOOKBACK_FLIPS شمعة، ويرجع قائمة (flip_idx, flip_val).
+    """
     n = len(trend)
-    if n < CONFIRM_CANDLES + 3:
-        return None
+    results = []
 
-    flip_idx = n - 1 - CONFIRM_CANDLES
-    flip_val = trend.iloc[flip_idx]
+    start = max(1, n - LOOKBACK_FLIPS - CONFIRM_CANDLES)
+    end = n - CONFIRM_CANDLES - 1
 
-    if flip_val == 0:
-        return None
-    if flip_val == trend.iloc[flip_idx - 1]:
-        return None
+    for i in range(end, start - 1, -1):
+        flip_val = int(trend.iloc[i])
+        prev_val = int(trend.iloc[i - 1])
 
-    for j in range(flip_idx + 1, n):
-        if trend.iloc[j] != flip_val:
-            return None
+        if flip_val == 0 or prev_val == flip_val:
+            continue
 
-    return int(flip_val)
+        # التأكد إن الشموع اللي بعده لحد شمعة التأكيد كلها بنفس الاتجاه
+        confirmed_ok = True
+        for j in range(i + 1, i + 1 + CONFIRM_CANDLES):
+            if j >= n or int(trend.iloc[j]) != flip_val:
+                confirmed_ok = False
+                break
+
+        if confirmed_ok:
+            results.append((i, flip_val))
+
+    return results
 
 
 def scan_once():
@@ -256,7 +273,7 @@ def scan_once():
     state_changed = False
 
     td_available = bool(TWELVE_API_KEY)
-    print(f"🔍 بدء الفحص (الذهب + 7 أزواج ين | Dema 7 + ATR 14×1.7 + تأكيد {CONFIRM_CANDLES} شمعة)...")
+    print(f"🔍 بدء الفحص (الذهب + 7 أزواج ين | Dema 7 + ATR 14×1.7)...")
 
     for idx, sym in enumerate(PAIRS):
         used_twelve = False
@@ -281,7 +298,6 @@ def scan_once():
                         print("🚫 تم تعطيل TwelveData لبقية هذا التشغيل.")
 
             if df is None:
-                # منع الرجوع لـ Yahoo في الذهب
                 if sym == "XAU/USD":
                     print("⚠️ تخطي الذهب XAU/USD (مفيش بيانات دقيقة من TwelveData حالياً).")
                     continue
@@ -317,85 +333,86 @@ def scan_once():
                 continue
 
             dema_atr, trend, atr_series = compute_backquant_exact(closed_df)
-            confirmed = check_confirmed_flip(trend)
+            flips = find_confirmed_flips(closed_df, trend)
 
             name = sym.replace("/", "")
-            price = closed_df["close"].iloc[-1]
-            line_val = dema_atr.iloc[-1]
-            atr_val = atr_series.iloc[-1]
-            last_ts = int(closed_df["time"].iloc[-1])
+            is_gold = (sym == "XAU/USD")
 
-            if confirmed is None:
+            max_dist_m = MAX_DIST_ATR_MULT_GOLD if is_gold else MAX_DIST_ATR_MULT
+            max_range_m = MAX_CANDLE_RANGE_ATR_GOLD if is_gold else MAX_CANDLE_RANGE_ATR
+            max_body_m = MAX_CANDLE_BODY_ATR_GOLD if is_gold else MAX_CANDLE_BODY_ATR
+
+            if not flips:
                 curr = "BUY/أخضر 🟢" if trend.iloc[-1] == 1 else ("SELL/أحمر 🔴" if trend.iloc[-1] == -1 else "أبيض ⚪")
-                print(f"ℹ️ {name}: {curr} | DemaAtr={line_val:.5f} | ATR={atr_val:.5f}")
+                print(f"ℹ️ {name}: {curr} | DemaAtr={dema_atr.iloc[-1]:.5f}")
                 continue
 
-            signal_key = f"{name}_{confirmed}_{last_ts}"
-            if signal_key in notified:
-                print(f"⏭️ {name}: الإشارة ({confirmed}) لهذه الشمعة تم إرسالها مسبقاً.")
-                continue
+            for flip_idx, flip_val in flips:
+                flip_ts = int(closed_df["time"].iloc[flip_idx])
+                signal_key = f"{name}_{flip_val}_{flip_ts}"
 
-            # فلتر 1: البعد عن الخط
-            if pd.notna(atr_val) and atr_val > 0:
-                dist_atr = abs(price - line_val) / atr_val
-                if dist_atr > MAX_DIST_ATR_MULT:
-                    print(f"⚠️ {name}: السعر بعيد عن الخط ({dist_atr:.2f}x ATR) - إلغاء الإشارة.")
+                if signal_key in notified:
                     continue
 
-                # فلتر 2: شمعة التأكيد عملاقة
-                c_high = closed_df["high"].iloc[-1]
-                c_low = closed_df["low"].iloc[-1]
-                c_open = closed_df["open"].iloc[-1]
-                c_close = closed_df["close"].iloc[-1]
+                flip_price = closed_df["close"].iloc[flip_idx]
+                flip_line = dema_atr.iloc[flip_idx]
+                flip_atr = atr_series.iloc[flip_idx]
 
-                c_range_atr = (c_high - c_low) / atr_val
-                c_body_atr = abs(c_close - c_open) / atr_val
+                # فلاتر السبايك
+                if pd.notna(flip_atr) and flip_atr > 0:
+                    dist_atr = abs(flip_price - flip_line) / flip_atr
+                    if dist_atr > max_dist_m:
+                        print(f"⚠️ {name}: شمعة القلب بعيدة عن الخط ({dist_atr:.2f}x ATR) - تخطي.")
+                        notified.add(signal_key)
+                        state_changed = True
+                        continue
 
-                if c_range_atr > MAX_CANDLE_RANGE_ATR or c_body_atr > MAX_CANDLE_BODY_ATR:
-                    print(f"⚠️ {name}: شمعة تأكيد عملاقة (Range={c_range_atr:.2f}x, Body={c_body_atr:.2f}x ATR) - إلغاء الإشارة.")
-                    continue
+                    c_high = closed_df["high"].iloc[flip_idx]
+                    c_low = closed_df["low"].iloc[flip_idx]
+                    c_open = closed_df["open"].iloc[flip_idx]
+                    c_close = closed_df["close"].iloc[flip_idx]
 
-            # فلتر 3: السعر الحالي لم يكسر الخط عكسياً
-            if has_live and pd.notna(live_close):
-                if confirmed == 1 and live_close < line_val:
-                    print(f"⚠️ {name}: رجع كسر الخط لحظياً - إلغاء BUY.")
-                    continue
-                if confirmed == -1 and live_close > line_val:
-                    print(f"⚠️ {name}: رجع كسر الخط لحظياً - إلغاء SELL.")
-                    continue
+                    c_range_atr = (c_high - c_low) / flip_atr
+                    c_body_atr = abs(c_close - c_open) / flip_atr
 
-            candle_time_eg = datetime.fromtimestamp(
-                closed_df["time"].iloc[-1], tz=timezone.utc
-            ).astimezone(CAIRO_TZ).strftime("%Y-%m-%d %H:%M")
+                    if c_range_atr > max_range_m or c_body_atr > max_body_m:
+                        print(f"⚠️ {name}: شمعة القلب عملاقة (Range={c_range_atr:.2f}x, Body={c_body_atr:.2f}x ATR) - تخطي.")
+                        notified.add(signal_key)
+                        state_changed = True
+                        continue
 
-            source_note = "TwelveData" if used_twelve else "Yahoo"
+                candle_time_eg = datetime.fromtimestamp(
+                    flip_ts, tz=timezone.utc
+                ).astimezone(CAIRO_TZ).strftime("%Y-%m-%d %H:%M")
 
-            if confirmed == 1:
-                send_telegram(
-                    f"🟢 <b>BUY إشارة مؤكدة (BackQuant DEMA ATR)</b>\n"
-                    f"الزوج: <b>{name}</b>\n"
-                    f"السعر: <code>{price:.5f}</code>\n"
-                    f"خط DemaAtr: <code>{line_val:.5f}</code>\n"
-                    f"التأكيد: <code>{CONFIRM_CANDLES} شمعة إغلاق بدون انعكاس</code>\n"
-                    f"شمعة التأكيد: <code>{candle_time_eg} (القاهرة)</code>\n"
-                    f"المصدر: <code>{source_note}</code>"
-                )
-                print(f"✅ BUY مؤكد {name} @ {price:.5f}")
+                source_note = "TwelveData" if used_twelve else "Yahoo"
 
-            elif confirmed == -1:
-                send_telegram(
-                    f"🔴 <b>SELL إشارة مؤكدة (BackQuant DEMA ATR)</b>\n"
-                    f"الزوج: <b>{name}</b>\n"
-                    f"السعر: <code>{price:.5f}</code>\n"
-                    f"خط DemaAtr: <code>{line_val:.5f}</code>\n"
-                    f"التأكيد: <code>{CONFIRM_CANDLES} شمعة إغلاق بدون انعكاس</code>\n"
-                    f"شمعة التأكيد: <code>{candle_time_eg} (القاهرة)</code>\n"
-                    f"المصدر: <code>{source_note}</code>"
-                )
-                print(f"✅ SELL مؤكد {name} @ {price:.5f}")
+                if flip_val == 1:
+                    send_telegram(
+                        f"🟢 <b>BUY إشارة مؤكدة (BackQuant DEMA ATR)</b>\n"
+                        f"الزوج: <b>{name}</b>\n"
+                        f"السعر: <code>{flip_price:.5f}</code>\n"
+                        f"خط DemaAtr: <code>{flip_line:.5f}</code>\n"
+                        f"التأكيد: <code>{CONFIRM_CANDLES} شمعة إغلاق بدون انعكاس</code>\n"
+                        f"شمعة القلب: <code>{candle_time_eg} (القاهرة)</code>\n"
+                        f"المصدر: <code>{source_note}</code>"
+                    )
+                    print(f"✅ BUY مؤكد {name} @ {flip_price:.5f}")
 
-            notified.add(signal_key)
-            state_changed = True
+                elif flip_val == -1:
+                    send_telegram(
+                        f"🔴 <b>SELL إشارة مؤكدة (BackQuant DEMA ATR)</b>\n"
+                        f"الزوج: <b>{name}</b>\n"
+                        f"السعر: <code>{flip_price:.5f}</code>\n"
+                        f"خط DemaAtr: <code>{flip_line:.5f}</code>\n"
+                        f"التأكيد: <code>{CONFIRM_CANDLES} شمعة إغلاق بدون انعكاس</code>\n"
+                        f"شمعة القلب: <code>{candle_time_eg} (القاهرة)</code>\n"
+                        f"المصدر: <code>{source_note}</code>"
+                    )
+                    print(f"✅ SELL مؤكد {name} @ {flip_price:.5f}")
+
+                notified.add(signal_key)
+                state_changed = True
 
         except Exception as e:
             print(f"❌ خطأ في {sym}: {e}")
