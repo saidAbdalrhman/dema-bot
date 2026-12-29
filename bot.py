@@ -26,13 +26,13 @@ PERIOD_ATR  = 14
 FACTOR_ATR  = 1.7
 TIMEFRAME   = "1h"
 
-# تأكيد الانعكاس: شمعة إغلاق واحدة
-CONFIRM_CANDLES = 1
+# تأكيد الانعكاس: 0 = إرسال فور قفل شمعة القلب بدون انتظار شمعة إضافية
+CONFIRM_CANDLES = 0
 
-# البحث عن آخر قلب في آخر 6 شمعات مقفولة عشان ميضيعش لو التشغيل اتأخر
+# البحث عن آخر قلب في آخر 6 شمعات مقفولة
 LOOKBACK_FLIPS = 6
 
-# فلاتر منع السبايك (مخففة للذهب عشان الحركات القوية تتبعت زي الشارت)
+# فلاتر منع السبايك (للذهب أوسع)
 MAX_DIST_ATR_MULT_GOLD    = 6.0
 MAX_CANDLE_RANGE_ATR_GOLD = 6.0
 MAX_CANDLE_BODY_ATR_GOLD  = 6.0
@@ -181,7 +181,6 @@ def pine_atr(df: pd.DataFrame, length: int) -> pd.Series:
 
 def compute_backquant_exact(df: pd.DataFrame):
     source = df["close"]
-
     ema1 = pine_ema(source, PERIOD_DEMA)
     ema2 = pine_ema(ema1, PERIOD_DEMA)
     dema_out = 2 * ema1 - ema2
@@ -200,7 +199,6 @@ def compute_backquant_exact(df: pd.DataFrame):
             continue
 
         val = dema_out.iloc[i] if (i == 0 or np.isnan(dema_atr[i - 1])) else dema_atr[i - 1]
-
         if true_lower.iloc[i] > val:
             val = true_lower.iloc[i]
         if true_upper.iloc[i] < val:
@@ -216,7 +214,6 @@ def compute_backquant_exact(df: pd.DataFrame):
             continue
 
         prev2 = dema_atr[i - 2] if i >= 2 else dema_atr[i - 1]
-
         dema_long = (dema_atr[i] > dema_atr[i - 1]) and (i < 2 or dema_atr[i - 1] <= prev2)
         dema_short = (dema_atr[i] < dema_atr[i - 1]) and (i < 2 or dema_atr[i - 1] >= prev2)
 
@@ -230,24 +227,17 @@ def compute_backquant_exact(df: pd.DataFrame):
 
 
 def find_confirmed_flips(df: pd.DataFrame, trend: pd.Series):
-    """
-    يدور على أي قلب مؤكد (استمر CONFIRM_CANDLES شمعة بنفس الاتجاه)
-    في آخر LOOKBACK_FLIPS شمعة، ويرجع قائمة (flip_idx, flip_val).
-    """
     n = len(trend)
     results = []
-
     start = max(1, n - LOOKBACK_FLIPS - CONFIRM_CANDLES)
     end = n - CONFIRM_CANDLES - 1
 
     for i in range(end, start - 1, -1):
         flip_val = int(trend.iloc[i])
         prev_val = int(trend.iloc[i - 1])
-
         if flip_val == 0 or prev_val == flip_val:
             continue
 
-        # التأكد إن الشموع اللي بعده لحد شمعة التأكيد كلها بنفس الاتجاه
         confirmed_ok = True
         for j in range(i + 1, i + 1 + CONFIRM_CANDLES):
             if j >= n or int(trend.iloc[j]) != flip_val:
@@ -256,7 +246,6 @@ def find_confirmed_flips(df: pd.DataFrame, trend: pd.Series):
 
         if confirmed_ok:
             results.append((i, flip_val))
-
     return results
 
 
@@ -273,7 +262,7 @@ def scan_once():
     state_changed = False
 
     td_available = bool(TWELVE_API_KEY)
-    print(f"🔍 بدء الفحص (الذهب + 7 أزواج ين | Dema 7 + ATR 14×1.7)...")
+    print(f"🔍 بدء الفحص (الذهب + 7 أزواج ين | Dema 7 + ATR 14×1.7 | تأكيد={CONFIRM_CANDLES})...")
 
     for idx, sym in enumerate(PAIRS):
         used_twelve = False
@@ -358,7 +347,6 @@ def scan_once():
                 flip_line = dema_atr.iloc[flip_idx]
                 flip_atr = atr_series.iloc[flip_idx]
 
-                # فلاتر السبايك
                 if pd.notna(flip_atr) and flip_atr > 0:
                     dist_atr = abs(flip_price - flip_line) / flip_atr
                     if dist_atr > max_dist_m:
@@ -393,7 +381,7 @@ def scan_once():
                         f"الزوج: <b>{name}</b>\n"
                         f"السعر: <code>{flip_price:.5f}</code>\n"
                         f"خط DemaAtr: <code>{flip_line:.5f}</code>\n"
-                        f"التأكيد: <code>{CONFIRM_CANDLES} شمعة إغلاق بدون انعكاس</code>\n"
+                        f"التأكيد: <code>{CONFIRM_CANDLES} شمعة</code>\n"
                         f"شمعة القلب: <code>{candle_time_eg} (القاهرة)</code>\n"
                         f"المصدر: <code>{source_note}</code>"
                     )
@@ -405,7 +393,7 @@ def scan_once():
                         f"الزوج: <b>{name}</b>\n"
                         f"السعر: <code>{flip_price:.5f}</code>\n"
                         f"خط DemaAtr: <code>{flip_line:.5f}</code>\n"
-                        f"التأكيد: <code>{CONFIRM_CANDLES} شمعة إغلاق بدون انعكاس</code>\n"
+                        f"التأكيد: <code>{CONFIRM_CANDLES} شمعة</code>\n"
                         f"شمعة القلب: <code>{candle_time_eg} (القاهرة)</code>\n"
                         f"المصدر: <code>{source_note}</code>"
                     )
